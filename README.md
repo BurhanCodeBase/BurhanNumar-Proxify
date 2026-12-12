@@ -2,6 +2,8 @@
 
 ![DevSecOps Pipeline](https://github.com/BurhanCodeBase/BurhanNumar-Proxify/actions/workflows/devsecops.yml/badge.svg)
 
+**Repository:** https://github.com/BurhanCodeBase/BurhanNumar-Proxify
+
 A GitHub Actions pipeline that puts **secrets, SAST, SCA, IaC, container and DAST
 scanning** in front of every merge, with clear blocking rules and a single place to
 track findings (GitHub code scanning, optionally DefectDojo).
