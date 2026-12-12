@@ -1,0 +1,335 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1" # weekly re-scan: new CVEs appear without code changes
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: secure-cicd-demo
+  PYTHON_VERSION: "3.13"
+  TRIVY_SEVERITY: HIGH,CRITICAL
+
+jobs:
+  # ---------------------------------------------------------------- secrets
+  secrets:
+    name: Secrets scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # scan the full git history, not only the last commit
+
+      - name: Run Gitleaks
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${{ github.workspace }}:/repo" \
+            ghcr.io/gitleaks/gitleaks:v8.21.2 \
+            detect --source /repo --redact --verbose \
+            --report-format sarif --report-path /repo/gitleaks.sarif
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        with:
+          name: report-gitleaks
+          path: gitleaks.sarif
+
+  # ------------------------------------------------------------ unit tests
+  test:
+    name: Unit tests + coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: Run pytest
+        run: |
+          pytest --cov=app --cov-report=xml --cov-report=term-missing \
+                 --cov-fail-under=80 --junitxml=reports/junit.xml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: |
+            coverage.xml
+            reports/junit.xml
+
+  # ------------------------------------------------------------------ SAST
+  sast-semgrep:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Semgrep
+        run: |
+          semgrep scan --config p/python --config p/flask --config p/dockerfile \
+            --sarif --output semgrep.sarif --error --metrics off
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('semgrep.sarif') != ''
+        with:
+          name: report-semgrep
+          path: semgrep.sarif
+
+  sast-sonarqube:
+    name: SAST + quality gate (SonarQube)
+    needs: test
+    # Enable by setting the repository variable SONAR_ENABLED=true
+    # and the secret SONAR_TOKEN (SonarCloud or self-hosted SonarQube).
+    if: vars.SONAR_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: coverage
+
+      - name: SonarQube scan (fails if the quality gate fails)
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+        with:
+          args: >
+            -Dsonar.qualitygate.wait=true
+            -Dsonar.qualitygate.timeout=300
+
+  # ------------------------------------------------------------------- SCA
+  sca:
+    name: Dependency scan (Trivy fs)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          severity: ${{ env.TRIVY_SEVERITY }}
+          ignore-unfixed: true
+          exit-code: "1"
+          format: sarif
+          output: trivy-fs.sarif
+          limit-severities-for-sarif: true
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        with:
+          name: report-trivy-fs
+          path: trivy-fs.sarif
+
+  # ------------------------------------------------------------------- IaC
+  iac:
+    name: IaC scan (Trivy config + Checkov)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy misconfiguration scan (blocking)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: ${{ env.TRIVY_SEVERITY }}
+          exit-code: "1"
+          format: sarif
+          output: trivy-config.sarif
+          limit-severities-for-sarif: true
+
+      - name: Checkov (report-only, see README)
+        if: always()
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform,dockerfile
+          soft_fail: true
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+
+      - name: Upload Trivy SARIF
+        if: always() && hashFiles('trivy-config.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-config.sarif
+          category: trivy-config
+
+      - name: Upload Checkov SARIF
+        if: always() && hashFiles('checkov.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: checkov.sarif
+          category: checkov
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-iac
+          path: |
+            trivy-config.sarif
+            checkov.sarif
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------------- container
+  container:
+    name: Build + image scan (Trivy image)
+    needs: [test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t "$IMAGE_NAME:${{ github.sha }}" .
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          severity: ${{ env.TRIVY_SEVERITY }}
+          ignore-unfixed: true
+          exit-code: "1"
+          format: sarif
+          output: trivy-image.sarif
+          limit-severities-for-sarif: true
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        with:
+          name: report-trivy-image
+          path: trivy-image.sarif
+
+      - name: Save image for DAST
+        run: docker save "$IMAGE_NAME:${{ github.sha }}" -o image.tar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  # ------------------------------------------------------------------ DAST
+  dast:
+    name: DAST (OWASP ZAP baseline)
+    needs: [container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+
+      - name: Start the application
+        run: |
+          docker load -i image.tar
+          docker run -d --name app -p 8000:8000 "$IMAGE_NAME:${{ github.sha }}"
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:8000/health && exit 0
+            sleep 1
+          done
+          docker logs app
+          exit 1
+
+      - name: ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: http://localhost:8000
+          fail_action: false # report-only until the rules are tuned, see README
+          allow_issue_writing: false
+          rules_file_name: .zap/rules.tsv
+          artifact_name: report-zap
+
+  # ----------------------------------------------------- vulnerability mgmt
+  defectdojo:
+    name: Import findings into DefectDojo
+    needs: [secrets, sast-semgrep, sca, iac, container]
+    # Runs even when a gate failed, so failing findings are tracked too.
+    # Enable with DEFECTDOJO_ENABLED=true, DEFECTDOJO_URL (variables)
+    # and DEFECTDOJO_API_KEY (secret).
+    if: always() && vars.DEFECTDOJO_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          path: reports
+          merge-multiple: true
+
+      - name: Re-import SARIF reports
+        env:
+          DD_URL: ${{ vars.DEFECTDOJO_URL }}
+          DD_API_KEY: ${{ secrets.DEFECTDOJO_API_KEY }}
+          DD_ENGAGEMENT: ${{ github.ref_name }}
+        run: ./scripts/defectdojo_import.sh reports

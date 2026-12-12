@@ -1,0 +1,2 @@
+# ZAP baseline rule overrides: <rule id>	<IGNORE|WARN|FAIL>	<comment>
+# Add entries here while triaging, then set fail_action: true in the workflow.

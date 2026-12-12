@@ -1,0 +1,10 @@
+.git
+.github
+infra
+tests
+scripts
+*.md
+**/__pycache__
+.pytest_cache
+coverage.xml
+reports

@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.coverage
+coverage.xml
+reports/
+*.sarif
+.terraform/
+*.tfstate
+*.tfstate.*
+.terraform.lock.hcl
