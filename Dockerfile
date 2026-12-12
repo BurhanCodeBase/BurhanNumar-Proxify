@@ -17,7 +17,10 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && rm -rf /var/
 RUN groupadd --system app && useradd --system --gid app --no-create-home app
 
 COPY requirements.txt .
-RUN pip install --upgrade pip setuptools && pip install -r requirements.txt
+# Install runtime dependencies, then remove pip itself: the running app does
+# not need a package manager, and pip vendors an old setuptools
+# (pkg_resources) that image scanners report as a HIGH CVE.
+RUN pip install -r requirements.txt && pip uninstall -y pip
 
 COPY app/ app/
 
